@@ -2,5 +2,19 @@
 name = "shellguard"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+description = "Analyseur statique de sécurité pour les Dockerfiles et les scripts Shell associés"
+repository = "https://github.com/1aksne/ShellGuard"
+readme = "README.md"
+publish = false
 
+# Dependency policy: every version is pinned exactly (`=`) and Cargo.lock
+# is committed, so every checkout builds with the same versions.
 [dependencies]
+clap = { version = "=4.6.7", features = ["derive"] }
+regex = "=1.13.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tree-sitter = "=0.27.2"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-containerfile = "=0.9.2"
