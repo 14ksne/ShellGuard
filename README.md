@@ -40,7 +40,7 @@ système.
 2. Clonez le dépôt et compilez le projet :
 
 ```bash
-git clone [https://github.com/1aksne/shellguard.git](https://github.com/1aksne/shellguard.git)
+git clone https://github.com/1aksne/ShellGuard.git
 cd ShellGuard
 cargo build --release
 ```
@@ -70,6 +70,52 @@ qu'étape bloquante.
 
 Il configurera un code de sortie d'erreur (`1`) si une vulnérabilité est
 détecté selon votre politique 
+
+---
+
+## Développement
+
+La version de Rust (1.95.0, édition 2024) est épinglée dans
+`rust-toolchain.toml` : `rustup` l'installe automatiquement à la première
+commande `cargo`.
+
+### Compiler
+
+```bash
+cargo build            # build de développement
+cargo build --release  # build optimisé -> target/release/shellguard
+```
+
+### Tester
+
+```bash
+cargo test             # tests unitaires (src/) et d'intégration (tests/)
+```
+
+### Vérifications exécutées par la CI
+
+Ces commandes doivent passer avant d'ouvrir une Pull Request :
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+### Structure du projet
+
+```txt
+src/
+├── main.rs      # CLI (`shellguard scan`)
+├── lib.rs       # Point d'entrée de la bibliothèque
+├── scanner/     # Découverte des fichiers (EF-01)
+├── ast/         # Parsing Tree-sitter (EF-03)
+├── context/     # Modélisation et suivi d'état (EF-04 à EF-06)
+├── rules/       # Règles de détection (EF-07)
+└── report/      # Confiance, rapports et politique CI (EF-08 à EF-10)
+tests/           # Tests d'intégration
+docs/specs/      # Cahier des charges et spécification technique
+```
 
 ---
 

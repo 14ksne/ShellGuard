@@ -18,7 +18,7 @@ Before submitting this PR, please ensure all the following commands pass
 successfully locally:
 
 - [ ] `cargo check`: The code compiles without errors.
-- [ ] `cargo fmt`: The code is formatted according to Rust standards.
+- [ ] `cargo fmt --check`: The code is formatted according to Rust standards.
 - [ ] `cargo clippy`: The linter reports no warnings.
 - [ ] `cargo test`: All unit and integration tests pass successfully.
 
