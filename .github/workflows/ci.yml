@@ -6,30 +6,37 @@ on:
   pull_request:
     branches: [ "main" ]  # Trigger on every PR
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check_and_test:
     name: Global verification
     runs-on: ubuntu-latest
 
-  # Download source code from github
-  steps:
-    - name: Retrieving the code
-      uses: actions/checkout@v4
+    steps:
+      # Download source code from github
+      - name: Retrieving the code
+        uses: actions/checkout@v4
 
-    # Install Rust and verification tools
-    - name: Rust install
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: clippy, rustfmt
+      # Install Rust (same version as rust-toolchain.toml) and verification tools
+      - name: Rust install
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy, rustfmt
 
-    # Check if code is readable by the compiler
-    - name: Compilation verification
-      run: cargo check
+      # Check formatting
+      - name: Format check (rustfmt)
+        run: cargo fmt --all -- --check
 
-    # Detects bad practices and prevents validation if there are any warnings
-    - name: Code analysis (clippy)
-      run: cargo clippy -- -D warnings
+      # Check if code is readable by the compiler
+      - name: Compilation verification
+        run: cargo check --all-targets --locked
 
-    # Run project tests
-    - name: Launch tests
-      run: cargo test 
+      # Detects bad practices and prevents validation if there are any warnings
+      - name: Code analysis (clippy)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Run project tests (unit + integration)
+      - name: Launch tests
+        run: cargo test --locked
