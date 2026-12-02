@@ -112,6 +112,7 @@ src/
 ├── ast/         # Parsing Tree-sitter (EF-03)
 ├── context/     # Modélisation et suivi d'état (EF-04 à EF-06)
 ├── rules/       # Règles de détection (EF-07)
+├── finding/     # Constats partagés entre règles et rapports
 └── report/      # Confiance, rapports et politique CI (EF-08 à EF-10)
 tests/           # Tests d'intégration
 docs/specs/      # Cahier des charges et spécification technique

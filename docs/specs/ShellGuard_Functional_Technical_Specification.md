@@ -81,6 +81,7 @@ shellguard/
 │   ├── ast/          # Parsing avec tree-sitter (EF-03)
 │   ├── context/      # Modélisation et suivi d'état (EF-04, EF-05, EF-06)
 │   ├── rules/        # Moteur de détection des 14 règles (EF-07)
+│   ├── finding/      # Constats partagés entre règles et rapports (EF-07, EF-08)
 │   └── report/       # Formats de sortie, confiance et politique CI (EF-08, EF-09, EF-10)
 └── tests/            # Corpus de benchmark et tests de régression (EF-12)
 ```
