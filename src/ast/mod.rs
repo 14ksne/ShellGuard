@@ -180,20 +180,32 @@ impl ParsedFile {
 
     /// Returns the syntax limit of a partial file, located at the first
     /// syntax error, or `None` if the file has no syntax error.
+    ///
+    /// Returns `Some` whenever [`ParsedFile::is_partial`] is `true`, even when
+    /// the error is in a hidden grammar node that no tree walk can see.
     pub fn syntax_limit(&self) -> Option<AnalysisLimit> {
-        let node = first_syntax_error(self.tree.root_node())?;
-        let message = if node.is_missing() {
-            format!(
-                "syntax error: missing `{}`; only the valid parts of this file were analyzed",
-                node.kind()
-            )
-        } else {
-            "syntax error; only the valid parts of this file were analyzed".to_string()
+        let (line, message) = match first_syntax_error(self.tree.root_node())? {
+            ErrorSite::Visible(node) => {
+                let message = if node.is_missing() {
+                    format!(
+                        "syntax error: missing `{}`; only the valid parts of this file were analyzed",
+                        node.kind()
+                    )
+                } else {
+                    "syntax error; only the valid parts of this file were analyzed".to_string()
+                };
+                (node.start_position().row + 1, message)
+            }
+            ErrorSite::Hidden(node) => (
+                end_line(node),
+                "syntax error: incomplete construct; only the valid parts of this file were analyzed"
+                    .to_string(),
+            ),
         };
-        // A node missing at the end of the input can start after the last
-        // newline: keep the location on a line that exists.
+        // A node can start or end after the last newline: keep the location
+        // on a line that exists.
         let last_line = self.source.lines().count().max(1);
-        let line = (node.start_position().row + 1).min(last_line);
+        let line = line.min(last_line);
         Some(AnalysisLimit {
             kind: LimitKind::Syntax,
             location: Location {
@@ -205,21 +217,44 @@ impl ParsedFile {
     }
 }
 
-/// Finds the node where the first syntax error starts, in document order.
+/// Where the first syntax error of a tree is.
+enum ErrorSite<'tree> {
+    /// An `ERROR` node, a `MISSING` node or a stray token: the error starts
+    /// where this node starts.
+    Visible(Node<'tree>),
+    /// The error is in a hidden grammar node below this one (e.g. a token
+    /// missing after a final `\` continuation): it ends where this node ends.
+    Hidden(Node<'tree>),
+}
+
+/// 1-based line where `node` ends. A node that ends at column 0 of a later
+/// line ends with a newline: its last character is on the line before.
+fn end_line(node: Node<'_>) -> usize {
+    let start = node.start_position();
+    let end = node.end_position();
+    if end.column == 0 && end.row > start.row {
+        end.row
+    } else {
+        end.row + 1
+    }
+}
+
+/// Finds the first syntax error, in document order.
 ///
 /// Tree-sitter often starts an `ERROR` node at the last valid statement
 /// before the error, so inside an `ERROR` node the first stray token
 /// (anonymous child) is a better location than the node itself.
 /// The search follows one branch down the tree, without recursion, so deep
-/// inputs cannot overflow the stack.
-fn first_syntax_error(root: Node<'_>) -> Option<Node<'_>> {
+/// inputs cannot overflow the stack. It returns `Some` whenever the root
+/// has an error.
+fn first_syntax_error(root: Node<'_>) -> Option<ErrorSite<'_>> {
     if !root.has_error() {
         return None;
     }
     let mut node = root;
     loop {
         if node.is_missing() {
-            return Some(node);
+            return Some(ErrorSite::Visible(node));
         }
         let in_error = node.is_error();
         let mut cursor = node.walk();
@@ -229,11 +264,13 @@ fn first_syntax_error(root: Node<'_>) -> Option<Node<'_>> {
         match next {
             // A stray token inside an `ERROR` node: the error starts here.
             Some(child) if in_error && !child.has_error() && !child.is_missing() => {
-                return Some(child);
+                return Some(ErrorSite::Visible(child));
             }
             Some(child) => node = child,
-            // No child holds the error: the node itself is the best location.
-            None => return Some(node),
+            // An `ERROR` node with no stray token: the error starts here.
+            None if in_error => return Some(ErrorSite::Visible(node)),
+            // No visible child holds the error: it is in a hidden node.
+            None => return Some(ErrorSite::Hidden(node)),
         }
     }
 }
@@ -394,5 +431,110 @@ mod tests {
             incomplete.to_string(),
             "the Bash parser did not complete on entrypoint.sh"
         );
+    }
+
+    const HIDDEN_ERROR_MESSAGE: &str =
+        "syntax error: incomplete construct; only the valid parts of this file were analyzed";
+
+    #[test]
+    fn hidden_missing_token_marks_dockerfile_partial() {
+        let file = dockerfile("FROM alpine\nRUN echo a \\\n");
+        // The token missing after the final `\` is in a hidden grammar node:
+        // no tree walk sees an ERROR or MISSING node, but the root has an error.
+        assert_eq!(error_nodes(&file), []);
+        assert!(file.tree.root_node().has_error());
+        assert!(file.is_partial());
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.kind, LimitKind::Syntax);
+        assert_eq!(limit.location.line, 2);
+        assert_eq!(limit.message, HIDDEN_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn hidden_error_points_at_the_last_line_of_the_continuation() {
+        let file = dockerfile("FROM alpine\nRUN echo a \\\n    b \\\n");
+        assert_eq!(error_nodes(&file), []);
+        // The RUN starts on line 2; the continuation is left open on line 3.
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.location.line, 3);
+        assert_eq!(limit.message, HIDDEN_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn final_backslash_without_newline_is_accepted_by_the_grammar() {
+        // tree-sitter-containerfile parses a final `\` with no newline after
+        // it as a complete RUN: there is no syntax error, so the file is not
+        // partial. ShellGuard adds no text-based detection on top of the tree.
+        let file = dockerfile("FROM alpine\nRUN echo a \\");
+        assert!(!file.tree.root_node().has_error());
+        assert!(!file.is_partial());
+        assert_eq!(file.syntax_limit(), None);
+    }
+
+    /// Every input used by the parsing tests (this module and
+    /// `tests/parsing.rs`), plus edge cases around errors and continuations.
+    const SAMPLES: &[(Grammar, &str)] = &[
+        (Grammar::Bash, "#!/bin/bash\necho \"$HOME\"\n"),
+        (Grammar::Bash, "if then fi (\n"),
+        (Grammar::Bash, "echo ok\nif then fi (\n"),
+        (Grammar::Bash, "echo ok\nif true; then\n  echo hi\n"),
+        (Grammar::Bash, "x=$(echo hi\necho done"),
+        (
+            Grammar::Bash,
+            "echo ok\nif then fi (\necho a\necho b\nfoo() { ) }\n",
+        ),
+        (Grammar::Bash, "echo a \\"),
+        (Grammar::Bash, "echo a \\\n"),
+        (Grammar::Bash, ""),
+        (Grammar::Dockerfile, "FROM alpine:3.20\nUSER app\n"),
+        (
+            Grammar::Dockerfile,
+            "FROM alpine:3.20\nCOPY entrypoint.sh /app/\nUSER app\nENTRYPOINT [\"/app/entrypoint.sh\"]\n",
+        ),
+        (
+            Grammar::Dockerfile,
+            "FROM alpine\nRUN echo ok\nENV\nUSER app\n",
+        ),
+        (Grammar::Dockerfile, "FROM alpine\nENV\n"),
+        (Grammar::Dockerfile, "FROM alpine\nENV A=1 \\"),
+        (Grammar::Dockerfile, "FROM alpine\nRUN echo a \\"),
+        (Grammar::Dockerfile, "FROM alpine\nRUN echo a \\\n"),
+        (
+            Grammar::Dockerfile,
+            "FROM alpine\nRUN echo a \\\n    b \\\n",
+        ),
+        (
+            Grammar::Dockerfile,
+            "FROM alpine\nRUN echo a \\\n    b \\\n\n",
+        ),
+        (
+            Grammar::Dockerfile,
+            "FROM alpine\nRUN echo a \\\n    b \\\nUSER app\n",
+        ),
+        (Grammar::Dockerfile, ""),
+    ];
+
+    #[test]
+    fn partial_files_always_have_a_syntax_limit_on_a_real_line() {
+        let mut partial = 0;
+        for &(grammar, source) in SAMPLES {
+            let file = match grammar {
+                Grammar::Bash => bash(source),
+                Grammar::Dockerfile => dockerfile(source),
+            };
+            let limit = file.syntax_limit();
+            assert_eq!(file.is_partial(), limit.is_some(), "{grammar:?} {source:?}");
+            if let Some(limit) = limit {
+                partial += 1;
+                let last_line = source.lines().count().max(1);
+                assert!(
+                    (1..=last_line).contains(&limit.location.line),
+                    "{grammar:?} {source:?}: line {} outside 1..={last_line}",
+                    limit.location.line
+                );
+            }
+        }
+        // The list must cover both cases, or the invariant proves nothing.
+        assert!(partial > 0 && partial < SAMPLES.len());
     }
 }
