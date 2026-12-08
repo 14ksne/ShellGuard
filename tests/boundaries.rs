@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 
 use shellguard::context::BuildContext;
-use shellguard::finding::{Confidence, Finding, Location, Severity};
+use shellguard::finding::{
+    AnalysisLimit, Confidence, Finding, LimitKind, Location, ScanResult, Severity,
+};
 use shellguard::report::{CiPolicy, Reporter};
 use shellguard::rules::{Rule, run};
 
@@ -37,8 +39,9 @@ impl Rule for FakeRule {
 struct FakeReporter;
 
 impl Reporter for FakeReporter {
-    fn render(&self, findings: &[Finding]) -> String {
-        findings
+    fn render(&self, result: &ScanResult) -> String {
+        result
+            .findings
             .iter()
             .map(|f| format!("{}:{}", f.rule_id, f.location.line))
             .collect::<Vec<_>>()
@@ -56,10 +59,13 @@ fn findings_for(severity: Severity, confidence: Confidence) -> Vec<Finding> {
 
 #[test]
 fn reporters_share_the_same_findings() {
-    let findings = findings_for(Severity::High, Confidence::High);
-    assert_eq!(FakeReporter.render(&findings), "T-001:1");
+    let result = ScanResult {
+        findings: findings_for(Severity::High, Confidence::High),
+        ..ScanResult::default()
+    };
+    assert_eq!(FakeReporter.render(&result), "T-001:1");
     // The findings were only borrowed: they are still usable.
-    assert_eq!(findings.len(), 1);
+    assert_eq!(result.findings.len(), 1);
 }
 
 #[test]
@@ -75,4 +81,39 @@ fn ci_passes_on_low_confidence_or_lower_severity() {
     assert!(!policy.fails(&findings_for(Severity::High, Confidence::Low)));
     assert!(!policy.fails(&findings_for(Severity::Medium, Confidence::High)));
     assert!(!policy.fails(&[]));
+}
+
+/// Test reporter that prints only the scan summary.
+struct SummaryReporter;
+
+impl Reporter for SummaryReporter {
+    fn render(&self, result: &ScanResult) -> String {
+        format!(
+            "{} analysés, {} partiels, {} limites",
+            result.analyzed_files,
+            result.partial_files.len(),
+            result.limits.len()
+        )
+    }
+}
+
+#[test]
+fn reporters_see_limits_and_partial_files() {
+    let result = ScanResult {
+        findings: Vec::new(),
+        limits: vec![AnalysisLimit {
+            kind: LimitKind::Syntax,
+            location: Location {
+                path: PathBuf::from("entrypoint.sh"),
+                line: 2,
+            },
+            message: "syntax error".to_string(),
+        }],
+        analyzed_files: 3,
+        partial_files: vec![PathBuf::from("entrypoint.sh")],
+    };
+    assert_eq!(
+        SummaryReporter.render(&result),
+        "3 analysés, 1 partiels, 1 limites"
+    );
 }
