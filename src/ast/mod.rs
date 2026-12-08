@@ -197,7 +197,7 @@ impl ParsedFile {
                 (node.start_position().row + 1, message)
             }
             ErrorSite::Hidden(node) => (
-                end_line(node),
+                last_non_blank_line(node, &self.source),
                 "syntax error: incomplete construct; only the valid parts of this file were analyzed"
                     .to_string(),
             ),
@@ -223,19 +223,21 @@ enum ErrorSite<'tree> {
     /// where this node starts.
     Visible(Node<'tree>),
     /// The error is in a hidden grammar node below this one (e.g. a token
-    /// missing after a final `\` continuation): it ends where this node ends.
+    /// missing after a final `\` continuation): it is located at the last
+    /// non-blank character of this node.
     Hidden(Node<'tree>),
 }
 
-/// 1-based line where `node` ends. A node that ends at column 0 of a later
-/// line ends with a newline: its last character is on the line before.
-fn end_line(node: Node<'_>) -> usize {
-    let start = node.start_position();
-    let end = node.end_position();
-    if end.column == 0 && end.row > start.row {
-        end.row
-    } else {
-        end.row + 1
+/// 1-based line of the last non-blank character of `node`.
+///
+/// A node can take in the newlines and blank lines that follow its last
+/// token: they are ignored. A blank node, or a byte range that does not fit
+/// `source`, falls back to the line where the node starts.
+fn last_non_blank_line(node: Node<'_>, source: &str) -> usize {
+    let start_line = node.start_position().row + 1;
+    match source.get(node.byte_range()).map(str::trim_end) {
+        Some(text) if !text.is_empty() => start_line + text.matches('\n').count(),
+        _ => start_line,
     }
 }
 
@@ -455,6 +457,16 @@ mod tests {
         let file = dockerfile("FROM alpine\nRUN echo a \\\n    b \\\n");
         assert_eq!(error_nodes(&file), []);
         // The RUN starts on line 2; the continuation is left open on line 3.
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.location.line, 3);
+        assert_eq!(limit.message, HIDDEN_ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn hidden_error_ignores_trailing_blank_lines() {
+        let file = dockerfile("FROM alpine\nRUN echo a \\\n    b \\\n\n");
+        assert_eq!(error_nodes(&file), []);
+        // The node takes in the blank line 4; the open `\` is on line 3.
         let limit = file.syntax_limit().unwrap();
         assert_eq!(limit.location.line, 3);
         assert_eq!(limit.message, HIDDEN_ERROR_MESSAGE);
