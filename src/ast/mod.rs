@@ -1,8 +1,16 @@
 //! Parsing of Dockerfiles and Bash scripts with Tree-sitter (EF-03).
+//!
+//! A tree with `ERROR` or `MISSING` nodes is not a parse failure: the file is
+//! partial, rules run on its valid parts and a [`LimitKind::Syntax`] limit is
+//! recorded (`docs/decisions.md` §3). Only a grammar that cannot be loaded or
+//! a parse that does not complete is a [`ParseError`].
 
+use std::fmt;
 use std::path::PathBuf;
 
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{Language, Node, Parser as TsParser, Tree};
+
+use crate::finding::{AnalysisLimit, LimitKind, Location};
 
 /// Tree-sitter grammar used for a given file type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,16 +26,124 @@ impl Grammar {
             Grammar::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Grammar::Bash => "Bash",
+            Grammar::Dockerfile => "Dockerfile",
+        }
+    }
+}
+
+/// Why parsing failed, without the file path (added by [`Parser::parse_file`]).
+enum Failure {
+    GrammarLoad(String),
+    Incomplete,
+}
+
+fn try_parse(grammar: Grammar, source: &str) -> Result<Tree, Failure> {
+    let mut parser = TsParser::new();
+    parser
+        .set_language(&grammar.language())
+        .map_err(|error| Failure::GrammarLoad(error.to_string()))?;
+    parser.parse(source, None).ok_or(Failure::Incomplete)
 }
 
 /// Parses `source` with the given grammar.
 ///
 /// Returns `None` if the grammar cannot be loaded or if parsing does not
-/// complete.
+/// complete. Use a [`Parser`] to know which of the two happened.
 pub fn parse(grammar: Grammar, source: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&grammar.language()).ok()?;
-    parser.parse(source, None)
+    try_parse(grammar, source).ok()
+}
+
+/// Error returned when a file cannot be parsed at all.
+///
+/// Syntax errors in the file are not reported here: see
+/// [`ParsedFile::is_partial`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// The Tree-sitter grammar could not be loaded (e.g. ABI mismatch).
+    GrammarLoad {
+        path: PathBuf,
+        grammar: Grammar,
+        reason: String,
+    },
+    /// Tree-sitter did not complete the parse.
+    Incomplete { path: PathBuf, grammar: Grammar },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::GrammarLoad {
+                path,
+                grammar,
+                reason,
+            } => write!(
+                f,
+                "cannot load the {} grammar to parse {}: {reason}",
+                grammar.name(),
+                path.display()
+            ),
+            ParseError::Incomplete { path, grammar } => write!(
+                f,
+                "the {} parser did not complete on {}",
+                grammar.name(),
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Turns the source of one file type into a [`ParsedFile`] (EF-03).
+pub trait Parser {
+    /// Grammar used by this parser.
+    fn grammar(&self) -> Grammar;
+
+    /// Parses `source` and bundles it with its path.
+    ///
+    /// A file with syntax errors is still returned: check
+    /// [`ParsedFile::is_partial`] and [`ParsedFile::syntax_limit`].
+    fn parse_file(&self, path: PathBuf, source: String) -> Result<ParsedFile, ParseError> {
+        let grammar = self.grammar();
+        match try_parse(grammar, &source) {
+            Ok(tree) => Ok(ParsedFile {
+                path,
+                grammar,
+                source,
+                tree,
+            }),
+            Err(Failure::GrammarLoad(reason)) => Err(ParseError::GrammarLoad {
+                path,
+                grammar,
+                reason,
+            }),
+            Err(Failure::Incomplete) => Err(ParseError::Incomplete { path, grammar }),
+        }
+    }
+}
+
+/// Parser for Bash scripts (`tree-sitter-bash`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BashParser;
+
+impl Parser for BashParser {
+    fn grammar(&self) -> Grammar {
+        Grammar::Bash
+    }
+}
+
+/// Parser for Dockerfiles (`tree-sitter-containerfile`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DockerfileParser;
+
+impl Parser for DockerfileParser {
+    fn grammar(&self) -> Grammar {
+        Grammar::Dockerfile
+    }
 }
 
 /// A file together with its source text and syntax tree.
@@ -54,5 +170,229 @@ impl ParsedFile {
             source,
             tree,
         })
+    }
+
+    /// Returns `true` if the tree contains an `ERROR` or `MISSING` node:
+    /// rules can only analyze the valid parts of the file.
+    pub fn is_partial(&self) -> bool {
+        self.tree.root_node().has_error()
+    }
+
+    /// Returns the syntax limit of a partial file, located at the first
+    /// syntax error, or `None` if the file has no syntax error.
+    pub fn syntax_limit(&self) -> Option<AnalysisLimit> {
+        let node = first_syntax_error(self.tree.root_node())?;
+        let message = if node.is_missing() {
+            format!(
+                "syntax error: missing `{}`; only the valid parts of this file were analyzed",
+                node.kind()
+            )
+        } else {
+            "syntax error; only the valid parts of this file were analyzed".to_string()
+        };
+        // A node missing at the end of the input can start after the last
+        // newline: keep the location on a line that exists.
+        let last_line = self.source.lines().count().max(1);
+        let line = (node.start_position().row + 1).min(last_line);
+        Some(AnalysisLimit {
+            kind: LimitKind::Syntax,
+            location: Location {
+                path: self.path.clone(),
+                line,
+            },
+            message,
+        })
+    }
+}
+
+/// Finds the node where the first syntax error starts, in document order.
+///
+/// Tree-sitter often starts an `ERROR` node at the last valid statement
+/// before the error, so inside an `ERROR` node the first stray token
+/// (anonymous child) is a better location than the node itself.
+/// The search follows one branch down the tree, without recursion, so deep
+/// inputs cannot overflow the stack.
+fn first_syntax_error(root: Node<'_>) -> Option<Node<'_>> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut node = root;
+    loop {
+        if node.is_missing() {
+            return Some(node);
+        }
+        let in_error = node.is_error();
+        let mut cursor = node.walk();
+        let next = node.children(&mut cursor).find(|child| {
+            child.has_error() || child.is_missing() || (in_error && !child.is_named())
+        });
+        match next {
+            // A stray token inside an `ERROR` node: the error starts here.
+            Some(child) if in_error && !child.has_error() && !child.is_missing() => {
+                return Some(child);
+            }
+            Some(child) => node = child,
+            // No child holds the error: the node itself is the best location.
+            None => return Some(node),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lists `(kind, 1-based line)` of every ERROR and MISSING node, to check
+    /// that a test input really produces the tree it is meant to test.
+    fn error_nodes(file: &ParsedFile) -> Vec<(&'static str, usize)> {
+        let mut found = Vec::new();
+        let mut stack = vec![file.tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.is_error() {
+                found.push(("ERROR", node.start_position().row + 1));
+            } else if node.is_missing() {
+                found.push(("MISSING", node.start_position().row + 1));
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        found
+    }
+
+    fn bash(source: &str) -> ParsedFile {
+        BashParser
+            .parse_file(PathBuf::from("entrypoint.sh"), source.to_string())
+            .unwrap()
+    }
+
+    fn dockerfile(source: &str) -> ParsedFile {
+        DockerfileParser
+            .parse_file(PathBuf::from("Dockerfile"), source.to_string())
+            .unwrap()
+    }
+
+    #[test]
+    fn parsers_use_their_grammar() {
+        assert_eq!(BashParser.grammar(), Grammar::Bash);
+        assert_eq!(DockerfileParser.grammar(), Grammar::Dockerfile);
+    }
+
+    #[test]
+    fn valid_bash_is_complete() {
+        let file = bash("#!/bin/bash\necho \"$HOME\"\n");
+        assert_eq!(file.path, PathBuf::from("entrypoint.sh"));
+        assert_eq!(file.grammar, Grammar::Bash);
+        assert_eq!(file.tree.root_node().kind(), "program");
+        assert!(!file.is_partial());
+        assert_eq!(file.syntax_limit(), None);
+    }
+
+    #[test]
+    fn valid_dockerfile_is_complete() {
+        let file = dockerfile("FROM alpine:3.20\nUSER app\n");
+        assert_eq!(file.grammar, Grammar::Dockerfile);
+        assert_eq!(file.tree.root_node().kind(), "source_file");
+        assert!(!file.is_partial());
+        assert_eq!(file.syntax_limit(), None);
+    }
+
+    #[test]
+    fn error_node_marks_bash_partial_at_the_error_line() {
+        let file = bash("echo ok\nif then fi (\n");
+        // Tree-sitter starts the ERROR node at line 1 (the valid `echo ok`),
+        // but the error itself is on line 2.
+        assert_eq!(error_nodes(&file), [("ERROR", 1)]);
+        assert!(file.is_partial());
+        assert_eq!(
+            file.syntax_limit(),
+            Some(AnalysisLimit {
+                kind: LimitKind::Syntax,
+                location: Location {
+                    path: PathBuf::from("entrypoint.sh"),
+                    line: 2,
+                },
+                message: "syntax error; only the valid parts of this file were analyzed"
+                    .to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_node_marks_bash_partial() {
+        let file = bash("echo ok\nif true; then\n  echo hi\n");
+        // The missing `fi` is placed after the last newline (line 4): the
+        // limit stays on the last line of the file.
+        assert_eq!(error_nodes(&file), [("MISSING", 4)]);
+        assert!(file.is_partial());
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.kind, LimitKind::Syntax);
+        assert_eq!(limit.location.line, 3);
+        assert!(limit.message.contains("missing `fi`"));
+    }
+
+    #[test]
+    fn missing_node_inside_a_line_keeps_its_line() {
+        let file = bash("x=$(echo hi\necho done");
+        assert!(
+            error_nodes(&file)
+                .iter()
+                .any(|&(kind, _)| kind == "MISSING")
+        );
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.location.line, 2);
+        assert!(limit.message.contains("missing `)`"));
+    }
+
+    #[test]
+    fn error_node_marks_dockerfile_partial_at_the_error_line() {
+        let file = dockerfile("FROM alpine\nRUN echo ok\nENV\nUSER app\n");
+        assert_eq!(error_nodes(&file), [("ERROR", 3)]);
+        assert!(file.is_partial());
+        let limit = file.syntax_limit().unwrap();
+        assert_eq!(limit.kind, LimitKind::Syntax);
+        assert_eq!(limit.location.path, PathBuf::from("Dockerfile"));
+        assert_eq!(limit.location.line, 3);
+    }
+
+    #[test]
+    fn limit_points_to_the_first_of_several_errors() {
+        let file = bash("echo ok\nif then fi (\necho a\necho b\nfoo() { ) }\n");
+        // Two ERROR nodes, and stray tokens up to line 5.
+        assert_eq!(error_nodes(&file), [("ERROR", 1), ("ERROR", 2)]);
+        assert_eq!(file.syntax_limit().unwrap().location.line, 2);
+    }
+
+    #[test]
+    fn parsed_file_new_and_parse_file_agree() {
+        let source = "echo ok\nif then fi (\n";
+        let old =
+            ParsedFile::new(PathBuf::from("a.sh"), Grammar::Bash, source.to_string()).unwrap();
+        let new = bash(source);
+        assert_eq!(
+            old.tree.root_node().to_sexp(),
+            new.tree.root_node().to_sexp()
+        );
+        assert_eq!(old.syntax_limit().map(|l| l.location.line), Some(2));
+    }
+
+    #[test]
+    fn parse_errors_explain_what_failed() {
+        let grammar_load = ParseError::GrammarLoad {
+            path: PathBuf::from("Dockerfile"),
+            grammar: Grammar::Dockerfile,
+            reason: "incompatible ABI".to_string(),
+        };
+        assert_eq!(
+            grammar_load.to_string(),
+            "cannot load the Dockerfile grammar to parse Dockerfile: incompatible ABI"
+        );
+        let incomplete = ParseError::Incomplete {
+            path: PathBuf::from("entrypoint.sh"),
+            grammar: Grammar::Bash,
+        };
+        assert_eq!(
+            incomplete.to_string(),
+            "the Bash parser did not complete on entrypoint.sh"
+        );
     }
 }
